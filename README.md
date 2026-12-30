@@ -8,6 +8,7 @@
 
 菜单内容：
 - 电池温度 / 目标 / 状态 / CPU 占空比 / 供电状态（只读）
+- **设定温度**：子菜单选 16–28°C（默认 21°C，选择会记住；±0.5°C 死区随目标移动）
 - **电池供电时也加热**：默认关闭（拔掉电源立刻停火）
 - **暂停加热**：手动停火
 - **退出 Toasty**
@@ -41,5 +42,5 @@ Toasty.app/Contents/MacOS/Toasty --selftest      # 控温逻辑 + 真实传感�
 Toasty.app/Contents/MacOS/Toasty --bench 30 30   # 限时 30s × 每核 30% 压测，自动退出
 ```
 
-可调常量都在 `main.swift` 顶部：`kTargetTemp`（目标温度）、`kMaxDuty`（占空比上限）、`kHighTempCutoff`、`kStepDuty` 等。
+可调常量都在 `main.swift` 顶部：`kDefaultTargetTemp`（默认目标温度，菜单可改 16–28°C 存在 UserDefaults 的 `targetTemp`）、`kMaxDuty`（占空比上限）、`kHighTempCutoff`、`kStepDuty` 等。
 实测（M4 Air，10 线程，utility QoS）：每核 50% 占空比 ≈ 活动监视器 335%（3.35 核当量，整机 33.5%）。

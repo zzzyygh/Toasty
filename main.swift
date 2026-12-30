@@ -4,8 +4,11 @@ import IOKit.ps
 import Darwin
 
 // MARK: - 可调常量
-let kVersion = "1.1"
-let kTargetTemp: Double = 21.0        // 目标电池温度（°C）
+let kVersion = "1.2"
+let kDefaultTargetTemp: Double = 21.0 // 默认目标电池温度（°C），菜单里可调
+let kMinTargetTemp: Double = 16.0
+let kMaxTargetTemp: Double = 28.0
+func clampTarget(_ v: Double) -> Double { max(kMinTargetTemp, min(kMaxTargetTemp, v)) }
 let kDeadband: Double = 0.5           // 目标附近 ±0.5°C 内不调整占空比
 let kMaxDuty: Int = 50                // 整机 CPU 占空比上限（%）
 let kStartDuty: Int = 15              // 开始加热时的占空比（%）
@@ -144,7 +147,7 @@ struct StepResult: Equatable {
     let note: String
 }
 
-func stepController(temp: Double?, duty: Int, onAC: Bool, allowBattery: Bool, paused: Bool) -> StepResult {
+func stepController(temp: Double?, duty: Int, onAC: Bool, allowBattery: Bool, paused: Bool, target: Double = kDefaultTargetTemp) -> StepResult {
     if paused { return StepResult(duty: 0, state: .pausedManual, note: "手动暂停") }
     if !onAC && !allowBattery { return StepResult(duty: 0, state: .pausedBattery, note: "电池供电，默认不加热") }
     guard let t = temp else {
@@ -153,7 +156,7 @@ func stepController(temp: Double?, duty: Int, onAC: Bool, allowBattery: Bool, pa
     if t >= kHighTempCutoff {
         return StepResult(duty: 0, state: .highTemp, note: "\(fmtTemp(t))°C ≥ 安全上限 \(fmtTemp(kHighTempCutoff))°C")
     }
-    let err = kTargetTemp - t
+    let err = target - t
     if err > kDeadband {
         let nd = duty <= 0 ? kStartDuty : min(kMaxDuty, duty + kStepDuty)
         return StepResult(duty: nd, state: .heating, note: "偏冷 \(String(format: "%.1f", err))°C → 占空比 \(duty)%→\(nd)%")
@@ -276,6 +279,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var loggedFirstTick = false
     var autoQuitAfter: Double?
 
+    private var tempMenuItem: NSMenuItem!
+    private var tempItems: [NSMenuItem] = []
+    private var targetTemp: Double {
+        get {
+            let v = UserDefaults.standard.double(forKey: "targetTemp")
+            return v == 0 ? kDefaultTargetTemp : clampTarget(v)
+        }
+        set { UserDefaults.standard.set(clampTarget(newValue), forKey: "targetTemp") }
+    }
+
     private var allowOnBattery: Bool {
         get { UserDefaults.standard.bool(forKey: "allowOnBattery") }
         set { UserDefaults.standard.set(newValue, forKey: "allowOnBattery") }
@@ -287,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         log.open()
-        log.write("启动", "Toasty v\(kVersion) 线程=\(burner.threadCount) 目标=\(fmtTemp(kTargetTemp))°C 安全上限=\(fmtTemp(kHighTempCutoff))°C 占空比上限=\(kMaxDuty)% 允许电池供电=\(allowOnBattery) 手动暂停=\(paused) 日志限制=\(kLogMaxBytes/1024)KB 日志=\(log.path)")
+        log.write("启动", "Toasty v\(kVersion) 线程=\(burner.threadCount) 目标=\(fmtTemp(targetTemp))°C 安全上限=\(fmtTemp(kHighTempCutoff))°C 占空比上限=\(kMaxDuty)% 允许电池供电=\(allowOnBattery) 手动暂停=\(paused) 日志限制=\(kLogMaxBytes/1024)KB 日志=\(log.path)")
         activityToken = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled, .automaticTerminationDisabled], reason: "Toasty 电池保温控制循环")
         smc = SMCReader()
         if smc == nil { log.write("传感器", "警告：无法打开 AppleSMC，电池温度将不可读") }
@@ -343,9 +356,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             m.addItem(it)
             return it
         }
-        infoTemp = info("电池温度 -- · 目标 \(fmtTemp(kTargetTemp)) °C")
+        infoTemp = info("电池温度 -- · 目标 \(fmtTemp(targetTemp)) °C")
         infoState = info("状态：-- · CPU 占用 ≈0%")
         infoPower = info("供电：--")
+        tempMenuItem = NSMenuItem(title: "设定温度：\(fmtTemp(targetTemp)) °C", action: nil, keyEquivalent: "")
+        let tempSub = NSMenu()
+        tempSub.autoenablesItems = false
+        for t in Int(kMinTargetTemp)...Int(kMaxTargetTemp) {
+            let it = NSMenuItem(title: "\(t) °C", action: #selector(selectTemp(_:)), keyEquivalent: "")
+            it.target = self
+            it.tag = t
+            it.isEnabled = true
+            tempSub.addItem(it)
+            tempItems.append(it)
+        }
+        tempMenuItem.submenu = tempSub
+        m.addItem(tempMenuItem)
         m.addItem(.separator())
         toggleBatteryItem = NSMenuItem(title: "电池供电时也加热", action: #selector(toggleBattery(_:)), keyEquivalent: "")
         toggleBatteryItem.target = self; toggleBatteryItem.isEnabled = true
@@ -370,6 +396,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func togglePause(_ sender: Any?) {
         paused.toggle()
         log.write("设置", "用户切换「暂停加热」→ \(paused ? "暂停" : "恢复")")
+        nextControlTick = tickCount + 1
+        updateUI()
+    }
+
+    @objc private func selectTemp(_ sender: NSMenuItem) {
+        let newTarget = Double(sender.tag)
+        guard newTarget != targetTemp else { return }
+        log.write("设置", "用户调整设定温度：\(fmtTemp(targetTemp))°C → \(fmtTemp(newTarget))°C")
+        targetTemp = newTarget
         nextControlTick = tickCount + 1
         updateUI()
     }
@@ -405,7 +440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let res = stepController(temp: temp, duty: duty, onAC: pw.onAC, allowBattery: allowOnBattery, paused: paused)
+        let res = stepController(temp: temp, duty: duty, onAC: pw.onAC, allowBattery: allowOnBattery, paused: paused, target: targetTemp)
         let oldDuty = duty
         if res.state.blocking {
             applyDuty(res.duty)
@@ -418,9 +453,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             applyDuty(res.duty)
             state = res.state
             nextControlTick = tickCount + kControlEveryTicks
-            let errStr: String = temp.map { String(format: "%+.1f", kTargetTemp - $0) } ?? "--"
+            let errStr: String = temp.map { String(format: "%+.1f", targetTemp - $0) } ?? "--"
             if lastLoggedDuty != duty || lastLogNote != res.note || !loggedFirstTick || lastState != state || oldDuty != duty {
-                log.write("控制", "温度=\(fmtTemp(temp))°C 目标=\(fmtTemp(kTargetTemp))°C 误差=\(errStr)°C 占空比 \(oldDuty)%→\(duty)% 状态=\(res.state.rawValue) 供电=\(pw.onAC ? "AC" : "电池") | \(res.note)")
+                log.write("控制", "温度=\(fmtTemp(temp))°C 目标=\(fmtTemp(targetTemp))°C 误差=\(errStr)°C 占空比 \(oldDuty)%→\(duty)% 状态=\(res.state.rawValue) 供电=\(pw.onAC ? "AC" : "电池") | \(res.note)")
                 lastLoggedDuty = duty
                 lastLogNote = res.note
             }
@@ -455,11 +490,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusItem.button?.image = statusImage(symbol) ?? statusImage("thermometer.medium")
         statusItem.button?.title = tStr
-        infoTemp.title = "电池温度 \(fmtTemp(lastTemp)) °C · 目标 \(fmtTemp(kTargetTemp)) °C（±\(fmtTemp(kDeadband))°C，安全上限 \(fmtTemp(kHighTempCutoff))°C）"
+        infoTemp.title = "电池温度 \(fmtTemp(lastTemp)) °C · 目标 \(fmtTemp(targetTemp)) °C（±\(fmtTemp(kDeadband))°C，安全上限 \(fmtTemp(kHighTempCutoff))°C）"
         infoState.title = "状态：\(state.rawValue) · 加热占空比 \(duty)%（\(burner.threadCount) 线程 × 每核 \(duty)%）"
         infoPower.title = "供电：\(lastPower.onAC ? "AC 电源（插电）" : "电池")"
         toggleBatteryItem.state = allowOnBattery ? .on : .off
         togglePauseItem.state = paused ? .on : .off
+        tempMenuItem.title = "设定温度：\(fmtTemp(targetTemp)) °C"
+        for it in tempItems { it.state = abs(Double(it.tag) - targetTemp) < 0.01 ? .on : .off }
     }
 }
 
@@ -513,7 +550,7 @@ func runSelftest() -> Int32 {
         print("\(cond ? "PASS" : "FAIL")  \(name)\(detail.isEmpty ? "" : "  [\(detail)]")")
         if !cond { failed += 1 }
     }
-    let T = kTargetTemp
+    let T = kDefaultTargetTemp
     // stepController 分支覆盖
     let cold = stepController(temp: T - 5, duty: 0, onAC: true, allowBattery: false, paused: false)
     check("插电偏冷起步→15%", cold.duty == 15 && cold.state == .heating, "\(cold)")
@@ -539,6 +576,10 @@ func runSelftest() -> Int32 {
     check("高温保护→0", hot.duty == 0 && hot.state == .highTemp, "\(hot)")
     let nilTemp = stepController(temp: nil, duty: 0, onAC: true, allowBattery: false, paused: false)
     check("温度不可读→保守 20%", nilTemp.duty == kUnknownTempDuty && nilTemp.state == .unknown, "\(nilTemp)")
+
+    let custom = stepController(temp: 22.0, duty: 10, onAC: true, allowBattery: false, paused: false, target: 25.0)
+    check("自定义目标 25°C：22°C 偏冷 → 加码 15%", custom.duty == 15 && custom.state == .heating, "\(custom)")
+    check("目标温度钳制 16–28", clampTarget(5) == 16 && clampTarget(99) == 28 && clampTarget(21.5) == 21.5, "5→\(clampTarget(5)) 99→\(clampTarget(99))")
 
     // 真实传感器
     let pw = readPower()
